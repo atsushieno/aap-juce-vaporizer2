@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Generates the launcher icon of this app from one vector definition.
+
+The icon is a single Vaporizer2-style display that sums up the synth: an
+envelope (MSEG) in front, a resonant low-pass filter response behind it, and
+the wavetable editor's harmonic bar strip along the floor. Colours loosely
+follow the plugin UI: chrome grey, a black display, mint waveforms and flat
+teal bars in bordered cells.
+
+Outputs:
+  app/src/main/res/drawable/ic_launcher_{background,foreground,monochrome}.xml
+  icon/app_icon.svg  (visible 72dp area of the adaptive icon, for the store)
+  icon/app_icon.png  (512x512 Play Store icon; needs rsvg-convert and ImageMagick)
+
+Run: python3 icon/generate.py
+"""
+import math
+import pathlib
+import subprocess
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DRAWABLE = ROOT / "app/src/main/res/drawable"
+OUT = ROOT / "icon"
+
+# Colours are (RRGGBB, alpha), loosely sampled from the plugin UI.
+CHROME_HI, CHROME_LO = ("383C42", 1.0), ("1F2226", 1.0)
+DISPLAY = ("000000", 1.0)
+MINT = "4FD1B5"
+WAVE_FILL = "2A8078"
+BAR = ("1A808C", 1.0)
+CELL, CELL_GREEN, CELL_BORDER = ("0D140D", 1.0), ("16331D", 1.0), ("5A5C61", 1.0)
+NODE = ("FFFFFF", 1.0)
+
+# Geometry on the 108dp adaptive icon canvas; keep it inside the 66dp safe zone.
+PANEL = (27.0, 31.0, 54.0, 46.0)  # x, y, width, height
+CELLS = dict(x0=29.5, x1=78.5, top=67.0, base=74.5, count=14, gap=0.5, green_every=4)
+FILTER = dict(x0=30.0, x1=78.0, top=37.0, bottom=65.0)
+ENVELOPE = [(30.0, 65.0), (37.5, 38.0), (47.0, 51.0), (62.0, 51.0), (78.0, 65.0)]  # attack, decay, sustain, release
+
+
+class Gradient:
+    def __init__(self, x1, y1, x2, y2, start, end):
+        self.x1, self.y1, self.x2, self.y2 = x1, y1, x2, y2
+        self.start, self.end = start, end
+
+
+class Shape:
+    def __init__(self, d, fill=None, stroke=None, width=0.0):
+        self.d, self.fill, self.stroke, self.width = d, fill, stroke, width
+
+
+def fmt(v):
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def polyline(points):
+    return "M" + " L".join(f"{fmt(x)},{fmt(y)}" for x, y in points)
+
+
+def rect(x, y, w, h):
+    return f"M{fmt(x)},{fmt(y)} H{fmt(x + w)} V{fmt(y + h)} H{fmt(x)} Z"
+
+
+def area(points, base):
+    (x0, _), (x1, _) = points[0], points[-1]
+    return polyline(points) + f" L{fmt(x1)},{fmt(base)} L{fmt(x0)},{fmt(base)} Z"
+
+
+def harmonic_cells():
+    """The wavetable editor's bar strip: a saw's 1/n harmonics, flat bars in square bordered cells."""
+    c = CELLS
+    w = (c["x1"] - c["x0"] - c["gap"] * (c["count"] - 1)) / c["count"]
+    height = c["base"] - c["top"]
+    for i in range(c["count"]):
+        x = c["x0"] + i * (w + c["gap"])
+        h = (height - 0.7) / (i + 1) + 0.7
+        green = c["green_every"] and i % c["green_every"] == 1
+        yield x, w, h, green
+
+
+def low_pass(n=80):
+    """Magnitude response of a resonant low-pass filter, on a log frequency axis."""
+    f = FILTER
+    points = []
+    for i in range(n + 1):
+        t = i / n
+        ratio = 10 ** (3 * t - 2)  # 0.01 .. 10 times the cutoff
+        magnitude = 1 / math.sqrt((1 - ratio * ratio) ** 2 + (ratio / 2.2) ** 2)
+        db = max(-24.0, 20 * math.log10(magnitude))
+        points.append((f["x0"] + (f["x1"] - f["x0"]) * t, f["top"] + (f["bottom"] - f["top"]) * (7.0 - db) / 31.0))
+    return points
+
+
+def background():
+    return [Shape("M0,0h108v108h-108z", fill=Gradient(0, 0, 0, 108, CHROME_HI, CHROME_LO))]
+
+
+def foreground():
+    shapes = [Shape(rect(*PANEL), fill=DISPLAY)]
+    c = CELLS
+    for x, w, h, green in harmonic_cells():
+        shapes.append(Shape(rect(x, c["top"], w, c["base"] - c["top"]), fill=CELL_GREEN if green else CELL))
+        shapes.append(Shape(rect(x, c["base"] - h, w, h), fill=BAR))
+        shapes.append(Shape(rect(x, c["top"], w, c["base"] - c["top"]), stroke=CELL_BORDER, width=0.45))
+    shapes.append(Shape(polyline(low_pass()), stroke=(MINT, 0.45), width=1.0))
+    top, base = min(y for _, y in ENVELOPE), max(y for _, y in ENVELOPE)
+    shapes.append(Shape(area(ENVELOPE, base), fill=Gradient(0, top, 0, base, (WAVE_FILL, 0.8), (DISPLAY[0], 0.0))))
+    shapes.append(Shape(polyline(ENVELOPE), stroke=(MINT, 1.0), width=1.7))
+    for x, y in ENVELOPE[1:-1]:
+        shapes.append(Shape(rect(x - 1.4, y - 1.4, 2.8, 2.8), fill=NODE))
+    return shapes
+
+
+def monochrome():
+    # Themed icons only use alpha: keep the bars, the curves and the envelope nodes.
+    white = "FFFFFF"
+    c = CELLS
+    shapes = [Shape(rect(x, c["base"] - h, w, h), fill=(white, 0.8)) for x, w, h, _ in harmonic_cells()]
+    shapes.append(Shape(polyline(low_pass()), stroke=(white, 0.5), width=1.2))
+    shapes.append(Shape(polyline(ENVELOPE), stroke=(white, 1.0), width=2.0))
+    shapes += [Shape(rect(x - 1.6, y - 1.6, 3.2, 3.2), fill=(white, 1.0)) for x, y in ENVELOPE[1:-1]]
+    return shapes
+
+
+def argb(colour):
+    rgb, alpha = colour
+    return f"#{round(alpha * 255):02X}{rgb}"
+
+
+def vector_drawable(shapes):
+    out = ['<?xml version="1.0" encoding="utf-8"?>',
+           "<!-- Generated by icon/generate.py; edit that instead. -->",
+           '<vector xmlns:android="http://schemas.android.com/apk/res/android"',
+           '    xmlns:aapt="http://schemas.android.com/aapt"',
+           '    android:width="108dp"', '    android:height="108dp"',
+           '    android:viewportWidth="108"', '    android:viewportHeight="108">']
+    for s in shapes:
+        attrs = [f'android:pathData="{s.d}"']
+        if isinstance(s.fill, tuple):
+            attrs += [f'android:fillColor="#{s.fill[0]}"', f'android:fillAlpha="{fmt(s.fill[1])}"']
+        if s.stroke:
+            attrs += [f'android:strokeColor="#{s.stroke[0]}"', f'android:strokeAlpha="{fmt(s.stroke[1])}"',
+                      f'android:strokeWidth="{fmt(s.width)}"',
+                      'android:strokeLineCap="butt"', 'android:strokeLineJoin="miter"']
+        out.append("    <path\n        " + "\n        ".join(attrs) + (">" if isinstance(s.fill, Gradient) else " />"))
+        if isinstance(s.fill, Gradient):
+            g = s.fill
+            out += ['        <aapt:attr name="android:fillColor">',
+                    '            <gradient android:type="linear"',
+                    f'                android:startX="{fmt(g.x1)}" android:startY="{fmt(g.y1)}"',
+                    f'                android:endX="{fmt(g.x2)}" android:endY="{fmt(g.y2)}"',
+                    f'                android:startColor="{argb(g.start)}" android:endColor="{argb(g.end)}" />',
+                    "        </aapt:attr>", "    </path>"]
+    out.append("</vector>")
+    return "\n".join(out) + "\n"
+
+
+def svg(shapes):
+    defs, body = [], []
+    for n, s in enumerate(shapes):
+        attrs = [f'd="{s.d}"']
+        if isinstance(s.fill, Gradient):
+            g = s.fill
+            defs.append(f'<linearGradient id="g{n}" gradientUnits="userSpaceOnUse" x1="{fmt(g.x1)}" y1="{fmt(g.y1)}"'
+                        f' x2="{fmt(g.x2)}" y2="{fmt(g.y2)}"><stop offset="0" stop-color="#{g.start[0]}"'
+                        f' stop-opacity="{fmt(g.start[1])}"/><stop offset="1" stop-color="#{g.end[0]}"'
+                        f' stop-opacity="{fmt(g.end[1])}"/></linearGradient>')
+            attrs.append(f'fill="url(#g{n})"')
+        elif s.fill:
+            attrs += [f'fill="#{s.fill[0]}"', f'fill-opacity="{fmt(s.fill[1])}"']
+        else:
+            attrs.append('fill="none"')
+        if s.stroke:
+            attrs += [f'stroke="#{s.stroke[0]}"', f'stroke-opacity="{fmt(s.stroke[1])}"',
+                      f'stroke-width="{fmt(s.width)}"', 'stroke-linecap="butt"', 'stroke-linejoin="miter"']
+        body.append(f"<path {' '.join(attrs)}/>")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<!-- Generated by icon/generate.py; edit that instead. -->\n'
+            '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="18 18 72 72">\n'
+            f"<defs>{''.join(defs)}</defs>\n" + "\n".join(body) + "\n</svg>\n")
+
+
+def main():
+    (DRAWABLE / "ic_launcher_background.xml").write_text(vector_drawable(background()))
+    (DRAWABLE / "ic_launcher_foreground.xml").write_text(vector_drawable(foreground()))
+    (DRAWABLE / "ic_launcher_monochrome.xml").write_text(vector_drawable(monochrome()))
+    svg_path = OUT / "app_icon.svg"
+    svg_path.write_text(svg(background() + foreground()))
+    png_path = OUT / "app_icon.png"
+    subprocess.run(["rsvg-convert", "-w", "512", "-h", "512", "-o", str(png_path), str(svg_path)], check=True)
+    # Google Play asks for a 32-bit PNG; rsvg-convert drops alpha from opaque images.
+    subprocess.run(["magick", str(png_path), f"PNG32:{png_path}"], check=True)
+
+
+if __name__ == "__main__":
+    main()
